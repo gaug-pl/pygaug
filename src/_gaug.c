@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <math.h>
+#include <ctype.h>
 
 /* ------------------------------------------------------------------ */
 /* interpreter state                                                   */
@@ -793,6 +794,196 @@ static PyObject *pygaug_set_args(PyObject *self, PyObject *args) {
 }
 
 /* ------------------------------------------------------------------ */
+/* host function bridge — Python callables callable from Gaug          */
+/* ------------------------------------------------------------------ */
+
+/* gaug_register_host_function() slots are capped at 64 by the embed
+   API; keep our bookkeeping table the same size. */
+#define PYGAUG_MAX_HOST_FNS 64
+
+typedef struct {
+    char name[128];
+    PyObject *callable;   /* owned reference; NULL = empty slot */
+} PyHostReg;
+
+static PyHostReg g_host_regs[PYGAUG_MAX_HOST_FNS];
+
+static int pygaug_name_valid(const char *name) {
+    if (!name || !*name || strlen(name) >= 64) return 0;
+    for (const char *p = name; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (!(isalnum(c) || c == '_' || c == '.')) return 0;
+    }
+    return 1;
+}
+
+/* GaugHostFn trampoline. Runs on the Gaug thread WITHOUT the GIL
+   (pygaug_run releases it), so re-acquire via PyGILState_Ensure — this
+   also makes nested pygaug.run() inside a callback safe. args[] boxes
+   are borrowed; the returned box's ownership transfers to the embed
+   dispatcher, which frees it. *error is snprintf'd by the dispatcher
+   immediately, so a static buffer is sufficient (g_gaug_lock serializes
+   all Gaug execution). */
+static GaugValue *pygaug_host_tramp(void *user, GaugValue *const *args,
+                                   int argc, const char **error) {
+    PyObject *callable = (PyObject *)user;
+    PyGILState_STATE gil = PyGILState_Ensure();
+
+    PyObject *result = NULL;
+    PyObject *pyargs = PyTuple_New(argc > 0 ? argc : 0);
+    if (pyargs) {
+        int ok = 1;
+        for (int i = 0; i < argc && ok; i++) {
+            PyObject *a = gaug_to_py(args[i], 0);
+            if (!a) { ok = 0; break; }
+            PyTuple_SET_ITEM(pyargs, i, a);
+        }
+        if (ok) result = PyObject_CallObject(callable, pyargs);
+        Py_DECREF(pyargs);
+    }
+    if (result) {
+        GaugValue *box = py_to_gaug(result, 0);
+        Py_DECREF(result);
+        if (box) {
+            PyGILState_Release(gil);
+            return box;
+        }
+    }
+
+    static char errbuf[512];
+    errbuf[0] = '\0';
+    PyObject *etype = NULL, *evalue = NULL, *etb = NULL;
+    PyErr_Fetch(&etype, &evalue, &etb);
+    if (evalue) {
+        PyObject *s = PyObject_Str(evalue);
+        if (s) {
+            const char *u = PyUnicode_AsUTF8(s);
+            if (u) snprintf(errbuf, sizeof errbuf, "pygaug host function: %s", u);
+            Py_DECREF(s);
+        }
+    }
+    Py_XDECREF(etype);
+    Py_XDECREF(evalue);
+    Py_XDECREF(etb);
+    if (!errbuf[0])
+        snprintf(errbuf, sizeof errbuf, "pygaug host function failed");
+    if (error) *error = errbuf;
+    PyGILState_Release(gil);
+    return NULL;
+}
+
+static PyObject *pygaug_register_function(PyObject *self, PyObject *args) {
+    const char *name;
+    PyObject *fn;
+    if (!PyArg_ParseTuple(args, "sO", &name, &fn)) return NULL;
+    (void)self;
+    if (!PyCallable_Check(fn)) {
+        PyErr_SetString(PyExc_TypeError, "register_function fn must be callable");
+        return NULL;
+    }
+    if (!pygaug_name_valid(name)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "register_function name must be 1-63 chars of "
+                        "letters, digits, '_' or '.'");
+        return NULL;
+    }
+    if (!ensure_init()) return NULL;
+
+    /* Reserve bookkeeping under the GIL: find the name's slot (or an
+       empty one), take our own reference on the callable. The slot is
+       committed only after the Gaug-side registration succeeds. */
+    PyHostReg *slot = NULL;
+    PyHostReg *empty = NULL;
+    for (int i = 0; i < PYGAUG_MAX_HOST_FNS; i++) {
+        if (g_host_regs[i].callable && !strcmp(g_host_regs[i].name, name)) {
+            slot = &g_host_regs[i];
+            break;
+        }
+        if (!empty && !g_host_regs[i].callable) empty = &g_host_regs[i];
+    }
+    if (!slot) {
+        if (!empty) {
+            PyErr_SetString(PyExc_RuntimeError,
+                            "pygaug: host function table full (64)");
+            return NULL;
+        }
+        slot = empty;
+        memset(slot, 0, sizeof *slot);
+        snprintf(slot->name, sizeof slot->name, "%s", name);
+    }
+    PyObject *old = slot->callable;
+    Py_INCREF(fn);
+    slot->callable = fn;   /* provisional — rolled back if register fails */
+
+    /* gaug_register_host_function is pure C table/env work: it needs
+       g_gaug_lock but NOT the GIL. Release the GIL first so a running
+       script's trampoline can never deadlock against us. */
+    int ok;
+    Py_BEGIN_ALLOW_THREADS
+    PyThread_acquire_lock(g_gaug_lock, 1);
+    ok = gaug_register_host_function(name, pygaug_host_tramp, fn);
+    PyThread_release_lock(g_gaug_lock);
+    Py_END_ALLOW_THREADS
+
+    if (!ok) {
+        slot->callable = old;
+        Py_DECREF(fn);
+        PyErr_Format(PyExc_RuntimeError,
+                     "pygaug: cannot register host function '%s' "
+                     "(name collision or table full)", name);
+        return NULL;
+    }
+    Py_XDECREF(old);
+    Py_RETURN_NONE;
+}
+
+static PyObject *pygaug_unregister_function(PyObject *self, PyObject *args) {
+    const char *name;
+    if (!PyArg_ParseTuple(args, "s", &name)) return NULL;
+    (void)self;
+    if (!ensure_init()) return NULL;
+
+    PyHostReg *slot = NULL;
+    for (int i = 0; i < PYGAUG_MAX_HOST_FNS; i++)
+        if (g_host_regs[i].callable && !strcmp(g_host_regs[i].name, name)) {
+            slot = &g_host_regs[i];
+            break;
+        }
+    if (!slot) {
+        PyErr_Format(PyExc_KeyError, "no host function named '%s'", name);
+        return NULL;
+    }
+    PyObject *fn = slot->callable;
+
+    int ok;
+    Py_BEGIN_ALLOW_THREADS
+    PyThread_acquire_lock(g_gaug_lock, 1);
+    ok = gaug_unregister_host_function(name);
+    PyThread_release_lock(g_gaug_lock);
+    Py_END_ALLOW_THREADS
+    if (!ok) {
+        PyErr_Format(PyExc_RuntimeError,
+                     "pygaug: gaug refused to unregister '%s'", name);
+        return NULL;
+    }
+    slot->callable = NULL;
+    Py_DECREF(fn);
+    Py_RETURN_TRUE;
+}
+
+static PyObject *pygaug_host_functions(PyObject *self, PyObject *args) {
+    (void)self; (void)args;
+    PyObject *out = PyList_New(0);
+    if (!out) return NULL;
+    for (int i = 0; i < PYGAUG_MAX_HOST_FNS; i++)
+        if (g_host_regs[i].callable) {
+            PyObject *s = PyUnicode_FromString(g_host_regs[i].name);
+            if (s) { PyList_Append(out, s); Py_DECREF(s); }
+        }
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
 /* module init                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -864,6 +1055,18 @@ static PyMethodDef pygaug_methods[] = {
      "set_filename(str): label shown in Gaug diagnostics."},
     {"set_args", pygaug_set_args, METH_VARARGS,
      "set_args(seq[str]): script arguments visible to runtime.args."},
+    {"register_function", pygaug_register_function, METH_VARARGS,
+     "register_function(name: str, fn: callable)\n"
+     "Expose a Python callable as a Gaug host function. Gaug scripts call\n"
+     "it like any builtin; args convert Gaug->Python, the return value\n"
+     "converts Python->Gaug. Names: 1-63 chars of letters, digits, '_' or\n"
+     "'.' (dotted names become module paths, e.g. 'ml.step'). Max 64 args\n"
+     "are forwarded; the callable runs with the GIL held."},
+    {"unregister_function", pygaug_unregister_function, METH_VARARGS,
+     "unregister_function(name: str) -> bool\n"
+     "Remove a Python-registered host function from Gaug."},
+    {"host_functions", pygaug_host_functions, METH_NOARGS,
+     "-> list[str]: names of Python callables registered as host functions."},
     {NULL, NULL, 0, NULL}
 };
 

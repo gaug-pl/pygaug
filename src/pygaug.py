@@ -390,6 +390,29 @@ def set_args(args) -> None:
     return _gaug.set_args(args)
 
 
+def register_function(name: str, fn) -> None:
+    """Expose a Python callable as a Gaug host function.
+
+    Gaug scripts call it like any builtin: ``ml.step(tok)``. Arguments
+    convert Gaug->Python and the return value converts Python->Gaug
+    (None/bool/int/float/str/bytes/list/tuple/dict). Names are 1-63 chars
+    of letters, digits, '_' or '.'; dotted names act like modules
+    ('ml.step' -> ``ml.step(...)``). The callable runs with the GIL held
+    and may itself call pygaug.run() (nested interpreters are safe).
+    """
+    return _gaug.register_function(name, fn)
+
+
+def unregister_function(name: str) -> bool:
+    """Remove a Python-registered host function from Gaug."""
+    return _gaug.unregister_function(name)
+
+
+def host_functions() -> list:
+    """-> list[str]: names of Python callables registered as host fns."""
+    return _gaug.host_functions()
+
+
 def main() -> None:
     print("pygaug", __version__ if "__version__" in globals() else "",
           "- Gaug", api_version())
