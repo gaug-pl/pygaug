@@ -1,0 +1,42 @@
+[project]
+name = "Gaug"
+version = "1.0.3"
+description = "Gaug is a new, modern embeddable general-purpose scripting language that targets performance, speed, ease of use and flexibility. It is mainly a high level language, but it still provides a tiny bit of low-level features."
+readme = "README.md"
+authors = [
+    { name = "Gaug Team", email = "gaugprogram@gmail.com" }
+]
+requires-python = ">=3.14,<3.15"
+dependencies = []
+license = "MIT"
+license-files = ["license.md"]
+
+[project.scripts]
+pygaug = "pygaug:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+[tool.hatch.build.targets.wheel]
+packages = ["src/pygaug.py"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/_gaug.pyd" = "_gaug.pyd"
+"src/gaug.dll" = "gaug.dll"
+"src/libbrotlicommon.dll" = "libbrotlicommon.dll"
+"src/libbrotlidec.dll" = "libbrotlidec.dll"
+"src/libcurl-4.dll" = "libcurl-4.dll"
+"src/libiconv-2.dll" = "libiconv-2.dll"
+"src/libidn2-0.dll" = "libidn2-0.dll"
+"src/libintl-8.dll" = "libintl-8.dll"
+"src/libpsl-5.dll" = "libpsl-5.dll"
+"src/libssh2-1.dll" = "libssh2-1.dll"
+"src/libunistring-5.dll" = "libunistring-5.dll"
+"src/libzstd.dll" = "libzstd.dll"
+"src/zlib1.dll" = "zlib1.dll"
+
+[tool.hatch.build.targets.sdist]
+include = ["src/**/*", "build_ext.bat", "pyproject.toml", "README.md", "license.md"]
+
+[tool.hatch.build.targets.sdist.force-include]
+"src/_gaug.pyd" = "src/_gaug.pyd"
