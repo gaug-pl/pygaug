@@ -26,6 +26,7 @@ __all__ = [
     "list_types", "types", "GaugType", "pragma",
     "api_version", "set_vm_enabled", "set_debug",
     "set_filename", "set_args",
+    "register", "unregister_function", "host_functions",
 ]
 
 # GAUG_* status codes from gauglanguage.h
@@ -390,21 +391,40 @@ def set_args(args) -> None:
     return _gaug.set_args(args)
 
 
-def register_function(name: str, fn) -> None:
-    """Expose a Python callable as a Gaug host function.
+def register(kind: str, name: str, value) -> None:
+    """Publish a Python object into Gaug under `name`.
 
-    Gaug scripts call it like any builtin: ``ml.step(tok)``. Arguments
-    convert Gaug->Python and the return value converts Python->Gaug
-    (None/bool/int/float/str/bytes/list/tuple/dict). Names are 1-63 chars
-    of letters, digits, '_' or '.'; dotted names act like modules
-    ('ml.step' -> ``ml.step(...)``). The callable runs with the GIL held
-    and may itself call pygaug.run() (nested interpreters are safe).
+    kind is one of:
+
+      "func"   — a callable becomes a Gaug host function: scripts call
+                 ``name(...)`` like any builtin (dotted names act like
+                 modules, e.g. "ml.step" -> ``ml.step(...)``). A
+                 GaugValue instead is published as a global — handy for
+                 Gaug functions obtained from exports_value() or
+                 get_global_value().
+      "var"    — any convertible Python value (None/bool/int/float/str/
+                 bytes/list/tuple/dict) or GaugValue becomes a mutable
+                 Gaug global.
+      "const"  — same as "var"; accepted for symmetry (Gaug globals have
+                 no const flag — script-side `const` decls are separate).
+      "class"  — a GaugValue is published as-is (a real Gaug class/dict).
+                 A Python dict becomes a Gaug dict whose callable members
+                 are registered as ``name.member`` host functions, so
+                 scripts can call ``Name.member(...)`` and read
+                 ``Name.field``. `this` is NOT bound — methods receive
+                 only their explicit arguments. Re-registering the same
+                 class name replaces the dict and drops stale members.
+
+    Names are 1-63 chars of letters, digits, '_' or '.'. Host functions
+    run with the GIL held and may themselves call pygaug.run() (nested
+    interpreters are safe); the table holds at most 64 entries.
     """
-    return _gaug.register_function(name, fn)
+    return _gaug.register(kind, name, value)
 
 
 def unregister_function(name: str) -> bool:
-    """Remove a Python-registered host function from Gaug."""
+    """Remove a Python-registered host function from Gaug (including
+    'name.member' entries created by register("class", ...))."""
     return _gaug.unregister_function(name)
 
 
@@ -418,5 +438,5 @@ def main() -> None:
           "- Gaug", api_version())
 
 
-__version__ = "1.0.2"
+__version__ = "1.0.5"
 __gaugversion__ = api_version

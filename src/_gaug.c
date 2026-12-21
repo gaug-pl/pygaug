@@ -872,22 +872,16 @@ static GaugValue *pygaug_host_tramp(void *user, GaugValue *const *args,
     return NULL;
 }
 
-static PyObject *pygaug_register_function(PyObject *self, PyObject *args) {
-    const char *name;
-    PyObject *fn;
-    if (!PyArg_ParseTuple(args, "sO", &name, &fn)) return NULL;
-    (void)self;
-    if (!PyCallable_Check(fn)) {
-        PyErr_SetString(PyExc_TypeError, "register_function fn must be callable");
-        return NULL;
-    }
+/* Core of register("func", name, callable): bookkeeping slot + trampoline
+   registration. Returns 1 on success; 0 with a Python exception set. */
+static int pygaug_host_fn_register(const char *name, PyObject *fn) {
     if (!pygaug_name_valid(name)) {
         PyErr_SetString(PyExc_ValueError,
-                        "register_function name must be 1-63 chars of "
+                        "register name must be 1-63 chars of "
                         "letters, digits, '_' or '.'");
-        return NULL;
+        return 0;
     }
-    if (!ensure_init()) return NULL;
+    if (!ensure_init()) return 0;
 
     /* Reserve bookkeeping under the GIL: find the name's slot (or an
        empty one), take our own reference on the callable. The slot is
@@ -905,7 +899,7 @@ static PyObject *pygaug_register_function(PyObject *self, PyObject *args) {
         if (!empty) {
             PyErr_SetString(PyExc_RuntimeError,
                             "pygaug: host function table full (64)");
-            return NULL;
+            return 0;
         }
         slot = empty;
         memset(slot, 0, sizeof *slot);
@@ -931,9 +925,199 @@ static PyObject *pygaug_register_function(PyObject *self, PyObject *args) {
         PyErr_Format(PyExc_RuntimeError,
                      "pygaug: cannot register host function '%s' "
                      "(name collision or table full)", name);
-        return NULL;
+        return 0;
     }
     Py_XDECREF(old);
+    return 1;
+}
+
+/* Remove one of our host-function registrations by name; returns 1 when a
+   slot was found and cleared (Gaug-side unregister attempted). */
+static int pygaug_host_fn_unregister(const char *name) {
+    PyHostReg *slot = NULL;
+    for (int i = 0; i < PYGAUG_MAX_HOST_FNS; i++)
+        if (g_host_regs[i].callable && !strcmp(g_host_regs[i].name, name)) {
+            slot = &g_host_regs[i];
+            break;
+        }
+    if (!slot) return 0;
+    PyObject *fn = slot->callable;
+    Py_BEGIN_ALLOW_THREADS
+    PyThread_acquire_lock(g_gaug_lock, 1);
+    gaug_unregister_host_function(name);
+    PyThread_release_lock(g_gaug_lock);
+    Py_END_ALLOW_THREADS
+    slot->callable = NULL;
+    Py_DECREF(fn);
+    return 1;
+}
+
+/* Shared 'publish a value as a Gaug global' core for register(). */
+static int pygaug_do_set_global(const char *name, PyObject *value_obj) {
+    GaugValue *box = py_to_gaug(value_obj, 0);
+    if (!box) return 0;
+    int ok;
+    Py_BEGIN_ALLOW_THREADS
+    PyThread_acquire_lock(g_gaug_lock, 1);
+    ok = gaug_set_global(name, box);
+    PyThread_release_lock(g_gaug_lock);
+    Py_END_ALLOW_THREADS
+    gaug_value_free(box);   /* set_global copies the value */
+    if (!ok) {
+        PyErr_SetString(PyExc_RuntimeError, "pygaug: set_global failed");
+        return 0;
+    }
+    return 1;
+}
+
+/* Publish `vbox` at dotted `path` under the Gaug lock. */
+static int pygaug_locked_set_global(const char *path, GaugValue *vbox) {
+    int ok;
+    Py_BEGIN_ALLOW_THREADS
+    PyThread_acquire_lock(g_gaug_lock, 1);
+    ok = gaug_set_global(path, vbox);
+    PyThread_release_lock(g_gaug_lock);
+    Py_END_ALLOW_THREADS
+    return ok;
+}
+
+/* register("class", name, value): a GaugValue publishes as-is (a real
+   Gaug class/dict); a Python dict becomes a Gaug dict in the GLOBAL
+   namespace whose callable members are host functions reachable as
+   Name.member(...) — `this` is NOT bound, methods receive only their
+   explicit arguments. Members are published via dotted set_global so
+   everything lands in one dict (host-fn registration alone would put
+   'Name' in the readonly builtin namespace instead). */
+static int pygaug_class_register(const char *name, PyObject *value_obj) {
+    if (PyObject_TypeCheck(value_obj, &PyGaugValueType))
+        return pygaug_do_set_global(name, value_obj);
+    if (!PyDict_Check(value_obj)) {
+        PyErr_SetString(PyExc_TypeError,
+                        "register('class', ...) value must be a dict or GaugValue");
+        return 0;
+    }
+    if (!pygaug_name_valid(name)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "register name must be 1-63 chars of "
+                        "letters, digits, '_' or '.'");
+        return 0;
+    }
+    if (!ensure_init()) return 0;
+
+    /* Drop stale 'name.*' member host-functions from a previous
+       registration of the same class name. */
+    size_t nl = strlen(name);
+    for (int i = 0; i < PYGAUG_MAX_HOST_FNS; i++) {
+        if (g_host_regs[i].callable &&
+            strncmp(g_host_regs[i].name, name, nl) == 0 &&
+            g_host_regs[i].name[nl] == '.')
+            pygaug_host_fn_unregister(g_host_regs[i].name);
+    }
+
+    /* Create the root dict first: registering 'name.member' host
+       functions would otherwise create a readonly 'name' dict in the
+       builtin namespace, and a same-named const there makes the global
+       publish fail. The global dict shadows it for scripts. */
+    GaugValue *root = gaug_value(GAUG_VALUE_DICT);
+    if (!root) { PyErr_NoMemory(); return 0; }
+    int pok = pygaug_locked_set_global(name, root);
+    gaug_value_free(root);
+    if (!pok) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "pygaug: cannot create class dict "
+                        "(name collision or const binding)");
+        return 0;
+    }
+
+    PyObject *key, *member;
+    Py_ssize_t pos = 0;
+    char mname[160];
+    while (PyDict_Next(value_obj, &pos, &key, &member)) {
+        if (!PyUnicode_Check(key)) {
+            PyErr_SetString(PyExc_TypeError,
+                            "register('class', ...) member names must be str");
+            return 0;
+        }
+        const char *kstr = PyUnicode_AsUTF8(key);
+        if (!kstr) return 0;
+        if (snprintf(mname, sizeof mname, "%s.%s", name, kstr) >=
+            (int)sizeof mname) {
+            PyErr_Format(PyExc_ValueError,
+                         "register('class', ...) member name too long: '%s'", kstr);
+            return 0;
+        }
+        GaugValue *vbox;
+        if (PyCallable_Check(member)) {
+            if (!pygaug_host_fn_register(mname, member)) return 0;
+            /* Resolve the just-published builtin back into a value box —
+               builtin_env lookup needs the Gaug lock. */
+            Py_BEGIN_ALLOW_THREADS
+            PyThread_acquire_lock(g_gaug_lock, 1);
+            vbox = gaug_value(GAUG_VALUE_BUILTIN, mname);
+            PyThread_release_lock(g_gaug_lock);
+            Py_END_ALLOW_THREADS
+            if (!vbox) {
+                PyErr_Format(PyExc_RuntimeError,
+                             "pygaug: cannot resolve host function '%s'", mname);
+                return 0;
+            }
+        } else {
+            vbox = py_to_gaug(member, 0);
+            if (!vbox) return 0;
+        }
+        pok = pygaug_locked_set_global(mname, vbox);
+        gaug_value_free(vbox);
+        if (!pok) {
+            PyErr_Format(PyExc_RuntimeError,
+                         "pygaug: cannot publish class member '%s'", mname);
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* register(kind, name, value) — unified host->Gaug publishing:
+     "func"  callable -> host function (Name(...) in scripts);
+             GaugValue -> published as a global (e.g. a Gaug function
+             obtained from exports_value()/get_global_value()).
+     "var"/"const" -> published as a mutable Gaug global (Gaug globals
+             have no const flag — "const" is accepted for symmetry).
+     "class" GaugValue -> published as-is; dict -> Gaug dict whose
+             callable members become Name.member(...) host functions. */
+static PyObject *pygaug_register(PyObject *self, PyObject *args) {
+    const char *kind, *name;
+    PyObject *value_obj;
+    if (!PyArg_ParseTuple(args, "ssO", &kind, &name, &value_obj)) return NULL;
+    (void)self;
+    if (!pygaug_name_valid(name)) {
+        PyErr_SetString(PyExc_ValueError,
+                        "register name must be 1-63 chars of "
+                        "letters, digits, '_' or '.'");
+        return NULL;
+    }
+
+    int ok;
+    if (!strcmp(kind, "func")) {
+        if (PyCallable_Check(value_obj)) {
+            ok = pygaug_host_fn_register(name, value_obj);
+        } else if (PyObject_TypeCheck(value_obj, &PyGaugValueType)) {
+            ok = pygaug_do_set_global(name, value_obj);
+        } else {
+            PyErr_SetString(PyExc_TypeError,
+                            "register('func', ...) value must be callable or GaugValue");
+            return NULL;
+        }
+    } else if (!strcmp(kind, "var") || !strcmp(kind, "const")) {
+        ok = pygaug_do_set_global(name, value_obj);
+    } else if (!strcmp(kind, "class")) {
+        ok = pygaug_class_register(name, value_obj);
+    } else {
+        PyErr_Format(PyExc_ValueError,
+                     "register kind must be 'func', 'var', 'const', or 'class' (got '%s')",
+                     kind);
+        return NULL;
+    }
+    if (!ok) return NULL;
     Py_RETURN_NONE;
 }
 
@@ -942,32 +1126,10 @@ static PyObject *pygaug_unregister_function(PyObject *self, PyObject *args) {
     if (!PyArg_ParseTuple(args, "s", &name)) return NULL;
     (void)self;
     if (!ensure_init()) return NULL;
-
-    PyHostReg *slot = NULL;
-    for (int i = 0; i < PYGAUG_MAX_HOST_FNS; i++)
-        if (g_host_regs[i].callable && !strcmp(g_host_regs[i].name, name)) {
-            slot = &g_host_regs[i];
-            break;
-        }
-    if (!slot) {
+    if (!pygaug_host_fn_unregister(name)) {
         PyErr_Format(PyExc_KeyError, "no host function named '%s'", name);
         return NULL;
     }
-    PyObject *fn = slot->callable;
-
-    int ok;
-    Py_BEGIN_ALLOW_THREADS
-    PyThread_acquire_lock(g_gaug_lock, 1);
-    ok = gaug_unregister_host_function(name);
-    PyThread_release_lock(g_gaug_lock);
-    Py_END_ALLOW_THREADS
-    if (!ok) {
-        PyErr_Format(PyExc_RuntimeError,
-                     "pygaug: gaug refused to unregister '%s'", name);
-        return NULL;
-    }
-    slot->callable = NULL;
-    Py_DECREF(fn);
     Py_RETURN_TRUE;
 }
 
@@ -1055,13 +1217,14 @@ static PyMethodDef pygaug_methods[] = {
      "set_filename(str): label shown in Gaug diagnostics."},
     {"set_args", pygaug_set_args, METH_VARARGS,
      "set_args(seq[str]): script arguments visible to runtime.args."},
-    {"register_function", pygaug_register_function, METH_VARARGS,
-     "register_function(name: str, fn: callable)\n"
-     "Expose a Python callable as a Gaug host function. Gaug scripts call\n"
-     "it like any builtin; args convert Gaug->Python, the return value\n"
-     "converts Python->Gaug. Names: 1-63 chars of letters, digits, '_' or\n"
-     "'.' (dotted names become module paths, e.g. 'ml.step'). Max 64 args\n"
-     "are forwarded; the callable runs with the GIL held."},
+    {"register", pygaug_register, METH_VARARGS,
+     "register(kind: str, name: str, value)\n"
+     "Publish a Python object into Gaug. kind is 'func' (callable ->\n"
+     "host function callable from scripts; GaugValue -> global),\n"
+     "'var'/'const' (any convertible value -> mutable global), or\n"
+     "'class' (GaugValue -> global; dict -> Gaug dict whose callable\n"
+     "members become Name.member(...) host functions). Names: 1-63\n"
+     "chars of letters, digits, '_' or '.' (dotted = module paths)."},
     {"unregister_function", pygaug_unregister_function, METH_VARARGS,
      "unregister_function(name: str) -> bool\n"
      "Remove a Python-registered host function from Gaug."},
